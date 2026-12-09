@@ -6,9 +6,11 @@ and identifier-type detection.
 """
 
 import json
+import os
 import re
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote, unquote
 
 #: Characters forbidden in Windows filenames.
 _FORBIDDEN_CHARS = r'[<>:"/\\|?*]'
@@ -70,12 +72,22 @@ def format_filename(author: str, year: str, fallback: str) -> str:
         return sanitize_filename(fallback)
 
 
+#: DOI or PubMed links accepted as input (doi.org, dx.doi.org, pubmed).
+_DOI_URL_RE = re.compile(r"^https?://(?:dx\.)?doi\.org/(10\..+)$", re.IGNORECASE)
+_PUBMED_URL_RE = re.compile(
+    r"^https?://(?:www\.)?(?:pubmed\.ncbi\.nlm\.nih\.gov|ncbi\.nlm\.nih\.gov/pubmed)/(\d+)/?",
+    re.IGNORECASE,
+)
+
+
 def detect_type(s: str) -> tuple[str, str]:
     """
     Detect the type of a user-entered identifier.
 
     Recognized formats: ``doi:10.…``, ``pmid:12345``, bare DOI (``10.…``),
-    bare PMID (5 to 8 digits).
+    DOI links (``https://doi.org/10.…``, ``dx.doi.org``), PubMed links
+    (``https://pubmed.ncbi.nlm.nih.gov/12345/``) and bare PMID (5 to 9
+    digits).
 
     Args:
         s: Entered string (text-file line, input field…).
@@ -85,15 +97,202 @@ def detect_type(s: str) -> tuple[str, str]:
         or ``"unknown"``.
     """
     s = s.strip()
-    if s.lower().startswith("doi:"):
+    low = s.lower()
+    if low.startswith("doi:"):
         return "doi", s[4:].strip()
-    if s.lower().startswith("pmid:"):
+    if low.startswith("pmid:"):
         return "pmid", s[5:].strip()
+    m = _DOI_URL_RE.match(s)
+    if m:
+        return "doi", unquote(m.group(1)).strip()
+    m = _PUBMED_URL_RE.match(s)
+    if m:
+        return "pmid", m.group(1)
     if s.startswith("10."):
         return "doi", s
-    if re.fullmatch(r"\d{5,8}", s):
+    if re.fullmatch(r"\d{5,9}", s):
         return "pmid", s
     return "unknown", s
+
+
+def quote_doi(doi: str) -> str:
+    """
+    Percent-encode a DOI for use in a URL path.
+
+    Old SICI-style DOIs contain ``<``, ``>``, ``;`` or ``#``, which break
+    URLs when inserted raw (``#`` silently truncates the URL). The ``/``
+    separators are kept.
+    """
+    return quote(doi.strip(), safe="/")
+
+
+#: URL fragments typical of supplementary material (never the article).
+_SUPPLEMENT_MARKERS = (
+    "suppl", "supplement", "/mmc", "_mmc", "-mmc", "media-", "/si/",
+    "_si.", "-si.", "esm", "moesm", "datasheet", "appendix",
+)
+
+
+def is_supplement_url(url: str) -> bool:
+    """Heuristic: does this PDF URL point to supplementary material?"""
+    u = url.lower().rsplit("?", 1)[0]
+    return any(k in u for k in _SUPPLEMENT_MARKERS)
+
+
+def write_bytes_atomic(path: Path, data: bytes) -> None:
+    """
+    Write a file atomically (temporary ``.part`` file, then rename).
+
+    An interrupted write therefore never leaves a truncated file under the
+    final name — which would otherwise be skipped as "already downloaded"
+    on the next run.
+    """
+    path = Path(path)
+    tmp = path.with_name(path.name + ".part")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
+# ─────────────────────────────────────────────
+#  BIBTEX
+# ─────────────────────────────────────────────
+
+#: Entry types that are not references.
+_BIB_SKIP_TYPES = {"comment", "string", "preamble"}
+
+#: Field name at the current position (``name =``).
+_BIB_FIELD_RE = re.compile(r"[\s,]*([A-Za-z][\w\-:.]*)\s*=\s*")
+
+
+def _bib_matching_brace(s: str, i: int) -> int:
+    """Index of the ``}`` closing the ``{`` at ``s[i]`` (or ``len(s)``)."""
+    depth = 0
+    j = i
+    while j < len(s):
+        c = s[j]
+        if c == "\\":
+            j += 2  # escaped character (\{ or \})
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return j
+        j += 1
+    return len(s)
+
+
+def _bib_read_value(s: str, i: int) -> tuple[str, int]:
+    """Read a field value starting at ``s[i]``; return ``(raw, end)``."""
+    if i >= len(s):
+        return "", i
+    if s[i] == "{":
+        j = _bib_matching_brace(s, i)
+        return s[i + 1 : j], j + 1
+    if s[i] == '"':
+        depth = 0
+        for j in range(i + 1, len(s)):
+            c = s[j]
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+            elif c == '"' and depth == 0 and s[j - 1] != "\\":
+                return s[i + 1 : j], j + 1
+        return s[i + 1 :], len(s)
+    m = re.match(r"[^,}\n]*", s[i:])
+    return m.group(0).strip(), i + m.end()
+
+
+def _bib_clean(value: str) -> str:
+    """Remove BibTeX braces, common escapes and extra whitespace."""
+    value = value.replace("\\{", "").replace("\\}", "")
+    value = value.replace("\\&", "&").replace("\\%", "%").replace("\\_", "_")
+    value = re.sub(r"[{}]", "", value)
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def _bib_first_author_family(raw_authors: str) -> str:
+    """
+    Family name of the first author of a BibTeX ``author`` field.
+
+    Handles ``Family, Given``, ``Given Family`` and corporate authors
+    fully wrapped in braces (``{World Health Organization}``).
+    """
+    first = re.split(r"\s+and\s+", raw_authors.strip(), maxsplit=1)[0].strip()
+    if not first:
+        return ""
+    if first.startswith("{") and _bib_matching_brace(first, 0) == len(first) - 1:
+        return _bib_clean(first)
+    first = _bib_clean(first)
+    if "," in first:
+        return first.split(",")[0].strip()
+    parts = first.split()
+    return parts[-1] if parts else ""
+
+
+def _clean_doi(doi: str) -> str:
+    """Strip ``doi:`` / ``https://doi.org/`` prefixes from a DOI."""
+    doi = doi.strip()
+    doi = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", doi, flags=re.I)
+    return unquote(doi).strip()
+
+
+def parse_bibtex(content: str) -> list[dict]:
+    """
+    Parse BibTeX content into article dicts.
+
+    A small brace-aware parser (no dependency): handles nested braces in
+    values (``{The {RNA}-seq landscape}``), quoted values, bare values
+    (``year = 2021``) and does not confuse ``booktitle`` with ``title``.
+
+    Args:
+        content: Text of a ``.bib`` file.
+
+    Returns:
+        List of dicts ``{title, full_title, doi, pmid, author, year,
+        journal}`` (``title`` is the output filename base).
+    """
+    articles: list[dict] = []
+    for m in re.finditer(r"@\s*(\w+)\s*\{", content):
+        if m.group(1).lower() in _BIB_SKIP_TYPES:
+            continue
+        start = m.end() - 1
+        body = content[start + 1 : _bib_matching_brace(content, start)]
+        # Skip the citation key
+        comma = body.find(",")
+        pos = comma + 1 if comma >= 0 else len(body)
+        fields: dict[str, str] = {}
+        while pos < len(body):
+            fm = _BIB_FIELD_RE.match(body, pos)
+            if not fm:
+                break
+            raw, pos = _bib_read_value(body, fm.end())
+            fields.setdefault(fm.group(1).lower(), raw)
+
+        n = len(articles) + 1
+        full_title = _bib_clean(fields.get("title", "")) or f"Untitled_{n}"
+        author = _bib_first_author_family(fields.get("author", ""))
+        ym = re.search(r"\d{4}", fields.get("year", "") or fields.get("date", ""))
+        year = ym.group(0) if ym else ""
+        doi = _clean_doi(_bib_clean(fields.get("doi", ""))) or None
+        pm = re.search(r"\d+", fields.get("pmid", ""))
+        journal = _bib_clean(
+            fields.get("journal", "") or fields.get("journaltitle", "")
+        )
+        articles.append(
+            {
+                "title": format_filename(author, year, full_title[:50]),
+                "full_title": full_title[:300],
+                "doi": doi,
+                "pmid": pm.group(0) if pm else None,
+                "author": author,
+                "year": year,
+                "journal": journal,
+            }
+        )
+    return articles
 
 
 def assign_unique_names(articles: list[dict]) -> int:

@@ -159,8 +159,12 @@ class SessionState:
         Args:
             cfg: New configuration to apply.
         """
+        # Local import: network imports this module.
+        from .network import set_contact_email
+
         self.config = cfg
-        self.email = cfg.email
+        self.email = cfg.email.strip()
+        set_contact_email(self.email)
         self.output_folder = cfg.output_folder or str(default_output_dir())
         Path(self.output_folder).mkdir(parents=True, exist_ok=True)
 

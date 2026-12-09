@@ -3,6 +3,7 @@ Network layer: HTTP requests, retry with backoff and connectivity
 diagnostics.
 """
 
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -39,14 +40,47 @@ _USER_AGENT = (
 # ─────────────────────────────────────────────
 
 
+#: One ``requests.Session`` per thread (a Session is not guaranteed
+#: thread-safe): reuses TCP/TLS connections and keeps the cookies set
+#: during publisher redirect chains.
+_thread_local = threading.local()
+
+#: Contact email sent to CrossRef (``mailto``) — puts requests in the
+#: CrossRef "polite pool" (faster, fewer rate limits). Set from the
+#: user's configuration by :func:`set_contact_email`.
+_contact_email = ""
+
+
+def set_contact_email(email: str) -> None:
+    """Set the contact email sent to scholarly APIs (CrossRef)."""
+    global _contact_email
+    _contact_email = (email or "").strip()
+
+
+def contact_email() -> str:
+    """Return the contact email configured for scholarly APIs."""
+    return _contact_email
+
+
+def _session() -> requests.Session:
+    """Return this thread's HTTP session (created on first use)."""
+    s = getattr(_thread_local, "session", None)
+    if s is None:
+        s = requests.Session()
+        _thread_local.session = s
+    return s
+
+
 def make_request(url: str, **kw) -> requests.Response:
     """
     Perform a GET request with default browser headers
     (some publishers reject clients that announce themselves as bots).
 
+    Requests go through a per-thread :class:`requests.Session`.
+
     Args:
         url: URL to fetch.
-        **kw: Arguments forwarded to :func:`requests.get`.
+        **kw: Arguments forwarded to :meth:`requests.Session.get`.
 
     Returns:
         The HTTP response.
@@ -59,7 +93,7 @@ def make_request(url: str, **kw) -> requests.Response:
         "application/pdf;q=0.8,*/*;q=0.7",
     )
     kw["headers"].setdefault("Accept-Language", "en-US,en;q=0.9,fr;q=0.8")
-    return requests.get(url, **kw)
+    return _session().get(url, **kw)
 
 
 def request_with_retry(

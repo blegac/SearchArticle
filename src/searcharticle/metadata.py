@@ -4,13 +4,69 @@ downloadable-article construction and title search.
 """
 
 import re
+import threading
 
-from .network import make_request, request_with_retry
-from .utils import format_filename, sanitize_filename
+from . import __version__
+from .network import contact_email, make_request, request_with_retry
+from .utils import format_filename, quote_doi, sanitize_filename
 
-#: Generic email sent to APIs (CrossRef, Unpaywall) as a courtesy.
-#: No personal data is stored or requested from the user.
-_EMAIL_API = "anonymous@example.com"
+#: Project URL, sent in the CrossRef User-Agent.
+_PROJECT_URL = "https://github.com/blegac/SearchArticle"
+
+#: CrossRef ``works/{doi}`` messages already fetched (DOI → message).
+#: Metadata, declared PDF links and the publisher page all come from the
+#: same record: one request per DOI instead of three. Only successful
+#: lookups are cached.
+_crossref_cache: dict[str, dict] = {}
+_crossref_lock = threading.Lock()
+
+
+def _crossref_headers() -> dict:
+    """User-Agent identifying the tool (and the user's email, if set)."""
+    email = contact_email()
+    contact = f"; mailto:{email}" if email else ""
+    return {"User-Agent": f"SearchArticle/{__version__} ({_PROJECT_URL}{contact})"}
+
+
+def _crossref_params() -> dict:
+    """``mailto`` query parameter for the CrossRef polite pool."""
+    email = contact_email()
+    return {"mailto": email} if email else {}
+
+
+def crossref_work(doi: str) -> dict | None:
+    """
+    Fetch (and cache) the CrossRef record of a DOI.
+
+    Args:
+        doi: DOI identifier.
+
+    Returns:
+        The ``message`` dict of the CrossRef response, or ``None``.
+    """
+    key = doi.strip().lower()
+    with _crossref_lock:
+        if key in _crossref_cache:
+            return _crossref_cache[key]
+
+    def req():
+        return make_request(
+            f"https://api.crossref.org/works/{quote_doi(doi)}",
+            params=_crossref_params(),
+            timeout=15,
+            headers=_crossref_headers(),
+        )
+
+    r, _err = request_with_retry(req)
+    if r is None or r.status_code != 200:
+        return None
+    try:
+        msg = r.json().get("message") or {}
+    except Exception:
+        return None
+    with _crossref_lock:
+        _crossref_cache[key] = msg
+    return msg
 
 
 def resolve_pmid(pmid: str) -> dict | None:
@@ -43,7 +99,8 @@ def resolve_pmid(pmid: str) -> dict | None:
         title = result.get("title", f"PMID_{pmid}")
         short_title = re.sub(r'[<>:"/\\|?*{}]', "", title)[:80]
         authors = result.get("authors", [])
-        author = authors[0].get("name", "").split()[0] if authors else ""
+        name_parts = (authors[0].get("name") or "").split() if authors else []
+        author = name_parts[0] if name_parts else ""
         am = re.search(r"\d{4}", result.get("pubdate", ""))
         year = am.group(0) if am else ""
         doi = next(
@@ -75,33 +132,25 @@ def resolve_doi_crossref(doi: str) -> dict:
         a dict with empty values (the DOI as fallback title).
     """
     try:
-
-        def req():
-            return make_request(
-                f"https://api.crossref.org/works/{doi}",
-                timeout=15,
-                headers={
-                    "User-Agent": (
-                        "SearchArticle/1.0 "
-                        f"(mailto:{_EMAIL_API})"
-                    )
-                },
-            )
-
-        r, _err = request_with_retry(req)
-        if not r or r.status_code != 200:
+        msg = crossref_work(doi)
+        if msg is None:
             return {"author": "", "year": "", "full_title": doi}
 
-        msg = r.json().get("message", {})
-
-        # First author (family name)
+        # First author (family name; "name" for corporate authors)
         raw_authors = msg.get("author", [])
-        author = raw_authors[0].get("family", "") if raw_authors else ""
+        first = raw_authors[0] if raw_authors else {}
+        author = first.get("family") or first.get("name") or ""
 
         # Publication year
-        pub = msg.get("published", {}) or msg.get("published-print", {}) or {}
+        pub = (
+            msg.get("published")
+            or msg.get("published-print")
+            or msg.get("published-online")
+            or msg.get("issued")
+            or {}
+        )
         parts = pub.get("date-parts", [[]])
-        year = str(parts[0][0]) if parts and parts[0] else ""
+        year = str(parts[0][0]) if parts and parts[0] and parts[0][0] else ""
 
         # Full title
         titres = msg.get("title", [])
@@ -142,19 +191,11 @@ def pdf_urls_crossref(doi: str) -> list[str]:
         List of PDF URLs (often a single one), empty if none declared.
     """
     try:
-
-        def req():
-            return make_request(
-                f"https://api.crossref.org/works/{doi}",
-                timeout=15,
-                headers={"User-Agent": f"SearchArticle/1.0 (mailto:{_EMAIL_API})"},
-            )
-
-        r, _err = request_with_retry(req)
-        if r is None or r.status_code != 200:
+        msg = crossref_work(doi)
+        if msg is None:
             return []
         urls: list[str] = []
-        for link in r.json().get("message", {}).get("link", []):
+        for link in msg.get("link", []):
             u = (link.get("URL") or "").strip()
             if u and _is_declared_pdf_url(u, link.get("content-type") or ""):
                 if u not in urls:
@@ -176,18 +217,9 @@ def publisher_url_crossref(doi: str) -> str | None:
         The publisher page URL, or ``None`` if not found.
     """
     try:
-
-        def req():
-            return make_request(
-                f"https://api.crossref.org/works/{doi}",
-                timeout=15,
-                headers={"User-Agent": f"SearchArticle/1.0 (mailto:{_EMAIL_API})"},
-            )
-
-        r, _err = request_with_retry(req)
-        if r is None or r.status_code != 200:
+        msg = crossref_work(doi)
+        if msg is None:
             return None
-        msg = r.json().get("message", {})
         resource = msg.get("resource", {}) or {}
         url = (resource.get("primary", {}) or {}).get("URL")
         if url:
@@ -253,7 +285,7 @@ def find_doi_by_title(
             "query.title": title_query,
             "rows": max_results,
             "select": "DOI,title,author,published,container-title,score",
-            "mailto": _EMAIL_API,
+            **_crossref_params(),
         }
         if author:
             params["query.author"] = author
@@ -263,7 +295,7 @@ def find_doi_by_title(
                 "https://api.crossref.org/works",
                 params=params,
                 timeout=15,
-                headers={"User-Agent": f"SearchArticle/1.0 (mailto:{_EMAIL_API})"},
+                headers=_crossref_headers(),
             )
 
         r, _err = request_with_retry(req_cr)
