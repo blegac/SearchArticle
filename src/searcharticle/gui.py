@@ -7,7 +7,6 @@ from the other package modules; this file is UI only.
 """
 
 import queue
-import re
 import subprocess
 import sys
 import threading
@@ -29,7 +28,13 @@ from .network import (
     diagnose_network,
     diagnostic_labels,
 )
-from .utils import assign_unique_names, detect_type, format_filename, sanitize_filename
+from .utils import (
+    assign_unique_names,
+    detect_type,
+    format_filename,
+    parse_bibtex,
+    sanitize_filename,
+)
 
 # ─────────────────────────────────────────────
 #  GLOBAL THEME
@@ -882,8 +887,10 @@ class App(ctk.CTk):
         threading.Thread(target=run, daemon=True).start()
 
     def _start_pmid_download(self):
-        pmid = self.pmid_var.get().strip()
-        if not pmid.isdigit():
+        kind, pmid = detect_type(self.pmid_var.get().strip())
+        if kind == "unknown" and pmid.isdigit():
+            kind = "pmid"
+        if kind != "pmid" or not pmid.isdigit():
             self._log("⚠  Invalid PMID (digits only).", "warning")
             return
 
@@ -1109,40 +1116,15 @@ class App(ctk.CTk):
         return articles
 
     def _parse_bib(self, file_path):
-        content = Path(file_path).read_text(encoding="utf-8")
-        articles = []
-        for i, entry in enumerate(re.split(r"@\w+\{", content)[1:], 1):
-            title_m = re.search(
-                r'title\s*=\s*[{"](.*?)[}"]', entry, re.IGNORECASE | re.DOTALL
-            )
-            title = (
-                re.sub(r"[{}]", "", title_m.group(1).strip() if title_m else f"Untitled_{i}")[
-                    :100
-                ]
-            )
-            doi_m = re.search(r'doi\s*=\s*[{"](.*?)[}"]', entry, re.IGNORECASE)
-            doi = doi_m.group(1).strip() if doi_m else None
-            author_m = re.search(r'author\s*=\s*[{"](.*?)[}"]', entry, re.IGNORECASE)
-            author = (
-                author_m.group(1).split(" and ")[0].split(",")[0].strip() if author_m else ""
-            )
-            year_m = re.search(r'year\s*=\s*[{"]*(\d{4})[}"]', entry, re.IGNORECASE)
-            year = year_m.group(1) if year_m else ""
-            journal_m = re.search(r'journal\s*=\s*[{"](.*?)[}"]', entry, re.IGNORECASE)
-            journal = re.sub(r"[{}]", "", journal_m.group(1).strip() if journal_m else "")
-            name = format_filename(author, year, title[:50])
-            articles.append(
-                {
-                    "title": name,
-                    "full_title": title,
-                    "doi": doi,
-                    "pmid": None,
-                    "author": author,
-                    "year": year,
-                    "journal": journal,
-                }
-            )
+        content = Path(file_path).read_text(encoding="utf-8", errors="replace")
+        articles = parse_bibtex(content)
+        n_no_id = sum(1 for a in articles if not a.get("doi") and not a.get("pmid"))
         self._log(f"✔  {len(articles)} articles in the BibTeX", "success")
+        if n_no_id:
+            self._log(
+                f"  ℹ  {n_no_id} without DOI/PMID — will be searched by title",
+                "muted",
+            )
         return articles
 
     def _start_downloads(self, articles):
@@ -1171,12 +1153,22 @@ class App(ctk.CTk):
                 "muted",
             )
 
+        # Set the flag BEFORE starting the thread: setting it inside the
+        # thread let a quick double-click start two batches in parallel.
+        self._running = True
         threading.Thread(
             target=self._run_downloads, args=(articles,), daemon=True
         ).start()
 
     def _run_downloads(self, articles):
-        self._running = True
+        try:
+            self._run_downloads_inner(articles)
+        except Exception as e:
+            self._log(f"✘  Unexpected error: {str(e)[:120]}", "error")
+        finally:
+            self._running = False
+
+    def _run_downloads_inner(self, articles):
         succeeded = failed = 0
         total = len(articles)
         self.after(0, self._update_prog, 0, total, 0, 0)
@@ -1204,4 +1196,3 @@ class App(ctk.CTk):
         )
         self._log(f"📁 {self.session.output_folder}", "muted")
         self._log(f"{'─'*54}", "muted")
-        self._running = False

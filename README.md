@@ -147,11 +147,13 @@ Point to a `.txt` file with identifiers, **one per line**. DOIs and PMIDs can be
 doi:10.1038/s41586-021-03819-2 ← DOI with prefix
 32589966                      ← bare PMID
 pmid:32589966                 ← PMID with prefix
+https://doi.org/10.1038/s41586-021-03819-2   ← DOI link
+https://pubmed.ncbi.nlm.nih.gov/32589966/    ← PubMed link
 # comment                     ← ignored line
 ```
 
 ### BibTeX
-Point to a `.bib` file. The title, author, year and DOI are extracted automatically from each entry.
+Point to a `.bib` file. The title, author, year, journal, DOI and PMID are extracted automatically from each entry (nested braces such as `{RNA}-seq`, quoted values and bare values like `year = 2021` are supported). Entries without a DOI or PMID are looked up by title on CrossRef.
 
 ---
 
@@ -247,7 +249,7 @@ SearchArticle/
 ├── SearchArticle.command      ← macOS launcher
 ├── src/
 │   └── searcharticle/
-│       ├── __init__.py        ← package version (1.0.0)
+│       ├── __init__.py        ← package version
 │       ├── __main__.py        ← entry point (python -m searcharticle)
 │       ├── config.py          ← config + session state (AppConfig, SessionState)
 │       ├── utils.py           ← name sanitizing, PDF detection, formatting, detect_type
@@ -257,7 +259,9 @@ SearchArticle/
 │       └── gui.py             ← CustomTkinter interface (App class)
 └── tests/
     ├── test_utils.py          ← unit tests (python -m unittest discover -s tests)
-    └── test_downloaders.py    ← downloader unit tests
+    ├── test_downloaders.py    ← downloader unit tests
+    ├── test_network.py        ← network / institution config tests
+    └── test_robustness.py     ← BibTeX parser, URL encoding, CrossRef cache…
 ```
 
 ---

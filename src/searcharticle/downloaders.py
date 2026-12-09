@@ -13,33 +13,57 @@ Each function returns ``(size_KB, detail)`` on success,
 simply absent from that source (move on to the next one silently).
 """
 
+import html as _html
 import re
 import time
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import quote, urljoin
 
 from .config import SessionState
 from .network import make_request, request_with_retry
-from .utils import write_manifest, is_pdf, sanitize_filename
+from .utils import (
+    is_pdf,
+    is_supplement_url,
+    quote_doi,
+    sanitize_filename,
+    write_bytes_atomic,
+    write_manifest,
+)
 
 #: Minimum size of a downloaded PDF (bytes).
 _PDF_MIN_PUBLISHER = 10000
 
-#: HTML patterns indicating an anti-bot verification page (Cloudflare…).
-_ANTIBOT_MARKERS = ("just a moment", "cf-chl", "challenge-platform", "captcha")
+#: HTML markers specific to anti-bot *challenge* pages (Cloudflare,
+#: DataDome, PerimeterX…). A bare "captcha" is deliberately NOT a marker:
+#: many normal article pages load reCAPTCHA for their login or comment
+#: forms, which used to abort the publisher source on valid pages.
+_ANTIBOT_MARKERS = (
+    "<title>just a moment",
+    "cf-chl",
+    "challenge-platform",
+    "cf-browser-verification",
+    "captcha-delivery.com",
+    "px-captcha",
+    "verify you are human",
+    "are you a robot",
+)
 
-#: Patterns to find a PDF link in a publisher page.
+#: Patterns to find a PDF link in a publisher page, most reliable first:
+#: ``citation_pdf_url`` is the PDF the publisher declares for indexers
+#: (Google Scholar); generic ``.pdf`` links come last because they often
+#: point to supplementary material.
 _PUBLISHER_PDF_PATTERNS = [
+    r'<meta[^>]+name\s*=\s*["\']citation_pdf_url["\'][^>]*content\s*=\s*["\']([^"\']+)',
+    r'<meta[^>]+content\s*=\s*["\']([^"\']+)["\'][^>]*name\s*=\s*["\']citation_pdf_url',
+    r'data-article-pdf="([^"]*)"',
+    r'"pdfUrl"\s*:\s*"([^"]*)"',
     r'href\s*=\s*"([^"]*\.pdf[^"]*)"',
     r"href\s*=\s*'([^']*\.pdf[^']*)'",
-    r'data-article-pdf="([^"]*)"',
-    r'"pdfUrl":"([^"]*)"',
-    r'citation_pdf_url"\s+content="([^"]*)"',
 ]
 
 
 def _is_antibot_page(html: str) -> bool:
-    """Detect an anti-bot verification page (Cloudflare, captcha…)."""
+    """Detect an anti-bot verification page (Cloudflare, DataDome…)."""
     t = html.lower()
     return any(k in t for k in _ANTIBOT_MARKERS)
 
@@ -57,18 +81,16 @@ def save_pdf(state: SessionState, data: bytes, title: str) -> int:
         File size in KB.
     """
     p = state.output_dir() / sanitize_filename(f"{title}.pdf")
-    p.write_bytes(data)
+    write_bytes_atomic(p, data)
     return len(data) // 1024
 
 
 def _absolute_url(url_pdf: str, page_url: str) -> str:
-    """Convert a relative PDF URL to an absolute URL."""
-    if url_pdf.startswith("//"):
-        return "https:" + url_pdf
-    if url_pdf.startswith("/"):
-        p = urlparse(page_url)
-        return f"{p.scheme}://{p.netloc}{url_pdf}"
-    return url_pdf
+    """
+    Convert a (possibly relative, HTML-escaped) PDF URL to an absolute
+    URL, resolved against the page URL.
+    """
+    return urljoin(page_url, _html.unescape(url_pdf.strip()))
 
 
 def _download_pdf(
@@ -127,14 +149,20 @@ def _download_pdf(
 
 
 def _extract_pdf_links(html: str) -> list[str]:
-    """Extract candidate PDF URLs from a page's HTML."""
+    """
+    Extract candidate PDF URLs from a page's HTML, most reliable first.
+
+    Links that look like supplementary material are moved to the end.
+    """
     links: list[str] = []
     for pat in _PUBLISHER_PDF_PATTERNS:
-        for m in re.finditer(pat, html):
-            u = m.group(1)
-            if u not in links:
+        for m in re.finditer(pat, html, re.IGNORECASE):
+            u = m.group(1).strip()
+            if u and u not in links:
                 links.append(u)
-    return links
+    main = [u for u in links if not is_supplement_url(u)]
+    supplements = [u for u in links if is_supplement_url(u)]
+    return main + supplements
 
 
 def dl_publisher(
@@ -188,7 +216,7 @@ def dl_publisher(
         log_cb(f"    → Resolving DOI via https://doi.org/{doi}", "muted")
     r, err = request_with_retry(
         lambda: make_request(
-            f"https://doi.org/{doi}", timeout=20, allow_redirects=True
+            f"https://doi.org/{quote_doi(doi)}", timeout=20, allow_redirects=True
         )
     )
     if r is not None and r.status_code == 200:
@@ -216,13 +244,14 @@ def dl_publisher(
             return None, f"Publisher page unreachable: {status2}"
         page_url, page_html = r2.url, r2.text
 
-    if _is_antibot_page(page_html):
+    # ── 2. Look for a PDF link in the page ────────────────────
+    links = _extract_pdf_links(page_html)
+    if not links and _is_antibot_page(page_html):
         if log_cb:
             log_cb("    ✘ Anti-bot verification page (publisher)", "warning")
         return None, "Publisher page protected (anti-bot)"
 
-    # ── 2. Look for a PDF link in the page ────────────────────
-    for link in _extract_pdf_links(page_html):
+    for link in links:
         pu = _absolute_url(link, page_url)
         if log_cb:
             log_cb(f"    → PDF found: {pu[:60]}...", "muted")
@@ -291,7 +320,9 @@ def dl_unpaywall(
 
     def req():
         return make_request(
-            f"https://api.unpaywall.org/v2/{doi}?email={state.email}", timeout=15
+            f"https://api.unpaywall.org/v2/{quote_doi(doi)}",
+            params={"email": state.email},
+            timeout=15,
         )
 
     r, err = request_with_retry(req)
@@ -386,7 +417,7 @@ def _dl_pdf_pmc(
         ``(size_KB, label)`` on success, ``(None, reason)`` otherwise.
     """
 
-    email_part = f"&email={state.email}" if state.email else ""
+    email_part = f"&email={quote(state.email, safe='@')}" if state.email else ""
     candidates = [
         f"https://europepmc.org/api/getPdf?pmcid={pmcid}{email_part}",
         f"https://pmc.ncbi.nlm.nih.gov/articles/{pmcid}/pdf/",
@@ -475,7 +506,14 @@ def dl_pmc_pmid(
             log_cb(f"    ✘ Conversion failed: {err}", "warning")
         return None, f"PMC idconv: {err}"
 
-    recs = rc.json().get("records", [])
+    if rc.status_code != 200:
+        if log_cb:
+            log_cb(f"    ✘ Conversion failed: HTTP {rc.status_code}", "warning")
+        return None, f"PMC idconv: HTTP {rc.status_code}"
+    try:
+        recs = rc.json().get("records", [])
+    except Exception:
+        return None, "PMC idconv: unreadable response"
     pmcid = recs[0].get("pmcid") if recs else None
 
     if not pmcid:
@@ -553,7 +591,9 @@ def _doi_by_title(article: dict, log_cb=None) -> str | None:
         results = find_doi_by_title(
             full_title,
             max_results=5,
-            author=(article.get("author") or "").split()[0],
+            # First word of the author; empty when unknown (used to
+            # raise IndexError, silently disabling the title search).
+            author=((article.get("author") or "").split() or [""])[0],
         )
     except Exception:
         return None
